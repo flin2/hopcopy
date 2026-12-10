@@ -212,6 +212,14 @@ def test_agent_guidance_package_copy_is_identical():
     assert (DOCS / "agent-guidance.md").read_bytes() == (ROOT / "src/hopcopy/agent-guidance.md").read_bytes()
 
 
+def test_agent_skill_is_the_guidance_with_a_header():
+    skill = (ROOT / "skills/hopcopy/SKILL.md").read_text(encoding="utf-8")
+    match = re.fullmatch(r"---\nname: hopcopy\ndescription: ([^\n]+)\n---\n\n(.*)", skill, re.DOTALL)
+    assert match is not None, "skills/hopcopy/SKILL.md needs a name and description header"
+    assert len(match.group(1)) <= 1024
+    assert match.group(2) == (DOCS / "agent-guidance.md").read_text(encoding="utf-8")
+
+
 def test_readme_links_are_absolute():
     # The README is also the PyPI project description, where relative links do not resolve.
     readme = (ROOT / "README.md").read_text(encoding="utf-8")

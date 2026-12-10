@@ -115,6 +115,119 @@ def _envelope(proc):
     return json.loads(proc.stdout.splitlines()[-1])
 
 
+@pytest.mark.parametrize(
+    ("shape", "checkpoint", "finish"),
+    [
+        ("directory", None, "copy"),
+        ("file", None, "copy"),
+        ("file", "ep.parked", "resume"),
+        ("file", "ep.published_unreceipted", "resume"),
+        ("file", "ep.parked", "abandon"),
+        ("file", "ep.parked", "abandon-with-conflict"),
+    ],
+)
+def test_publication_on_filesystem_without_cross_directory_links(tmp_path, shape, checkpoint, finish):
+    env, source, home, work, state, transports = _setup(tmp_path)
+    destination = home / "incoming" / "copied"
+    if shape == "file":
+        source = source.parent / "payload"
+        source.write_bytes(b"parked payload")
+    fs_switch = "fs=no_cross_link"
+    test = fs_switch if checkpoint is None else f"{fs_switch},checkpoint={checkpoint}"
+    result = run_tool(
+        ["copy", str(source), f"cluster1:{destination}", "--json"], env=env, transports=transports, test=test
+    )
+    assert result.returncode == (0 if checkpoint is None else 86), (result.stdout, result.stderr)
+    (attempt_dir,) = (state / "attempts").iterdir()
+    attempt = attempt_dir.name
+    park = destination.with_name(f".hopcopy-{attempt}.park")
+
+    if checkpoint is not None:
+        assert park.read_bytes() == source.read_bytes()
+        assert destination.exists() == (checkpoint == "ep.published_unreceipted")
+        if destination.exists():
+            assert destination.stat().st_ino == park.stat().st_ino
+        observed = run_tool(["owns", f"cluster1:{park}", "--json"], env=env, transports=transports)
+        assert observed.returncode == 0, observed.stderr
+        owned = _envelope(observed)["result"]
+        assert owned["owned"]
+        assert (owned["attempt"], owned["kind"], owned["evidence"]) == (attempt, "park", "records")
+        parent = run_tool(["owns", f"cluster1:{park.parent}", "--json"], env=env, transports=transports)
+        assert parent.returncode == 0, parent.stderr
+        assert any(item["location"] == str(park) for item in _envelope(parent)["result"]["contains"])
+
+        if finish == "resume":
+            args = ["resume", attempt, "--json"]
+        else:
+            if finish == "abandon-with-conflict":
+                destination.write_bytes(b"unrelated")
+            args = ["cleanup", attempt, "--abandon", "--reason", "test cleanup", "--json"]
+        result = run_tool(args, env=env, transports=transports, test=fs_switch)
+        assert result.returncode == 0, (result.stdout, result.stderr)
+
+    assert not park.exists()
+    assert not list(work.iterdir())
+    record = json.loads((attempt_dir / "record.json").read_text(encoding="utf-8"))
+    assert record["publication"]["method"] == ("park_link" if shape == "file" else "plain_rename")
+    if finish.startswith("abandon"):
+        assert record["status"] == "abandoned"
+        if finish == "abandon-with-conflict":
+            assert destination.read_bytes() == b"unrelated"
+        else:
+            assert not destination.exists()
+        return
+
+    assert record["phase"] == "cleaned"
+    assert (attempt_dir / "receipt.json").is_file()
+    assert list(destination.parent.iterdir()) == [destination]
+    if shape == "file":
+        assert destination.read_bytes() == source.read_bytes()
+    else:
+        assert snapshot(destination) == snapshot(source)
+
+
+def test_plain_rename_abandon_leaves_foreign_directory(tmp_path):
+    env, source, home, work, state, transports = _setup(tmp_path)
+    destination = home / "incoming" / "copied"
+    result = run_tool(
+        ["copy", str(source), f"cluster1:{destination}", "--json"],
+        env=env,
+        transports=transports,
+        test="fs=no_cross_link,checkpoint=ep.intent_written",
+    )
+    assert result.returncode == 86, (result.stdout, result.stderr)
+    (attempt_dir,) = (state / "attempts").iterdir()
+    (receiver_work,) = work.iterdir()
+    assert (receiver_work / "stage").is_dir()
+    intent = json.loads((receiver_work / "intent.json").read_text(encoding="utf-8"))
+    assert intent["method"] == "plain_rename"
+    destination.mkdir()
+    inode = destination.stat().st_ino
+
+    abandoned = run_tool(
+        ["cleanup", attempt_dir.name, "--abandon", "--reason", "test cleanup", "--json"],
+        env=env,
+        transports=transports,
+    )
+
+    assert abandoned.returncode == 0, (abandoned.stdout, abandoned.stderr)
+    assert destination.is_dir() and destination.stat().st_ino == inode
+    assert not list(destination.iterdir())
+    assert not list(work.iterdir())
+
+
+def test_site_check_reports_fallback_publication_methods(tmp_path):
+    env, _source, _home, _work, _state, transports = _setup(tmp_path)
+    checked = run_tool(
+        ["site", "check", "workstation", "--json"], env=env, transports=transports, test="fs=no_cross_link"
+    )
+    assert checked.returncode == 0, (checked.stdout, checked.stderr)
+    parent = next(item for item in _envelope(checked)["result"]["checks"] if item["name"] == "work.parents[0]")
+    assert parent["ok"]
+    assert "file publication=park_link" in parent["detail"]
+    assert "directory publication=plain_rename" in parent["detail"]
+
+
 @pytest.fixture
 def endpoint_fault_cli(monkeypatch, capsys):
     """Send a fault-injected module to the normal local-process endpoint."""

@@ -447,15 +447,20 @@ def test_large_relay_copy_is_followed_live_from_second_process(tmp_path, capsys)
         assert len(byte_values) >= 10, f"only {len(byte_values)} upload/download progress events arrived live"
         for step in ("upload", "download"):
             values = [event["bytes_done"] for event in live_byte_events if event["event"] == step]
-            assert all(left < right for left, right in zip(values, values[1:], strict=False)), (
-                f"{step} byte counts did not increase: {values}"
+            # Samples arrive at most once a second and repeat while a transfer pauses, so they never fall
+            # and grow overall rather than rising at every sample.
+            assert all(left <= right for left, right in zip(values, values[1:], strict=False)), (
+                f"{step} byte counts fell: {values}"
             )
+            assert len(values) < 2 or values[0] < values[-1], f"{step} byte counts did not grow: {values}"
         progress_events = [json.loads(line) for line in progress_lines]
         relay_totals = {
             step: max(event["bytes_total"] for event in progress_events if event["event"] == step)
             for step in ("upload", "download")
         }
-        assert all(2 * GIB <= total < 2 * GIB + 1024 * 1024 for total in relay_totals.values())
+        assert all(2 * GIB <= total < 2 * GIB + 1024 * 1024 for total in relay_totals.values()), (
+            f"relay totals outside 2 GiB to 2 GiB + 1 MiB: {relay_totals}"
+        )
 
         assert destination.stat().st_size == 2 * GIB
         stop_sampling.set()

@@ -135,7 +135,7 @@ def plan_probe(args, ctx):
         raise workdir.OpError("bad_request", "shape must be 'file' or 'directory'")
     if type(args["create"]) is not bool:
         raise workdir.OpError("bad_request", "create must be a boolean")
-    allowed_methods = ("rename", "reserve") if args["shape"] == "directory" else ("link", "rename")
+    allowed_methods = publish._METHODS[args["shape"]]
     test = getattr(ctx, "hello", {}).get("test", {})
     forced_method = test.get("publish_method") if isinstance(test, dict) else None
     if forced_method is not None and forced_method not in allowed_methods:
@@ -143,8 +143,6 @@ def plan_probe(args, ctx):
             "bad_request",
             f"test switch publish_method must be one of {allowed_methods!r} for a {args['shape']}",
         )
-    import os
-
     if not os.path.isdir(args["parent"]) or os.path.islink(args["parent"]):
         if args["create"]:
             try:
@@ -154,18 +152,21 @@ def plan_probe(args, ctx):
             if not os.path.isdir(args["parent"]) or os.path.islink(args["parent"]):
                 raise workdir.OpError("no_work_place", f"work parent is not a real directory: {args['parent']}")
         else:
-            return {"exclusive_rename": False, "hard_link": False, "method": None, "parent_exists": False}
-    support = publish.probe(args["parent"])
-    if args["shape"] == "directory":
-        method = "rename" if support["exclusive_rename"] else "reserve"
-    elif support["hard_link"]:
-        method = "link"
-    elif support["exclusive_rename"]:
-        method = "rename"
-    else:
+            return {
+                "exclusive_rename": False,
+                "hard_link": False,
+                "same_dir_link": False,
+                "dir_rename_replaces_empty": False,
+                "method": None,
+                "parent_exists": False,
+            }
+    support = publish.probe(args["parent"], simulate_fs=publish._simulate_fs(ctx))
+    try:
+        method = publish._method_for(args["shape"], support, forced_method)
+    except workdir.OpError as exc:
+        if exc.code != "no_publication_method":
+            raise
         method = None
-    if forced_method is not None:
-        method = forced_method
     return {**support, "method": method, "parent_exists": True}
 
 

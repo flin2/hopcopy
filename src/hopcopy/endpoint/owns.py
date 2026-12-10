@@ -121,7 +121,7 @@ def _contained_markers(path_forms, parents):
 def _destination_candidates(path_forms, locations):
     found = []
     for item in locations:
-        if item["kind"] != "destination":
+        if item["kind"] not in ("destination", "park"):
             continue
         try:
             workdir._validate_attempt(item["attempt"])

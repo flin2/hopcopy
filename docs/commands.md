@@ -137,6 +137,8 @@ Flags: `--all`, `--cursor TEXT`, `--json`, `--min-size SIZE`, `--needs-attention
 
 Checks whether a path belongs to an attempt. Pass `SITE:PATH` for a directory on a site. A bare path is checked on the workstation.
 
+Location kinds are `work_dir`, `stage`, `destination`, and `park` (the park name of an unsettled `park_link` attempt).
+
 `result.contains` lists owned locations inside the requested path from this workstation's records and, for `SITE:PATH`, from the site's owner markers under its configured `[work] parents`. Each item has `evidence` set to `records` or `marker`. When both sources identify the same work directory, the item uses `records` and keeps the path as recorded.
 
 Remove a directory recursively only when `result.owned` is false and both `result.contains` and `result.unreadable` are empty. A nonempty `result.unreadable` names the attempt records HopCopy could not read. The answer reflects one moment. A copy started afterwards can place work under that directory.
@@ -163,7 +165,7 @@ Flags: `--json`. JSON result fields: `key`, `path`, `schema`, `site`, `ssh`, `ta
 
 **Synopsis:** `hopcopy site check SITE [--roundtrip [--with OTHER]] [--json]`
 
-Checks site-file validity, SSH session, identity, interpreter, and work parents. If `[relay]` exists, it also checks rclone, config-file safety, credentials, and remote access. `--roundtrip` verifies visibility through a relay; with `--with OTHER` it checks two named sites, and both ends must have relay configuration.
+Checks site-file validity, SSH session, identity, interpreter, and work parents. It creates and removes small probe files in each usable work parent (or its nearest existing ancestor) to find its [file and directory publication methods](sites.md#endpoint-setup-and-relay-credentials). If `[relay]` exists, the command also checks rclone, config-file safety, credentials, and remote access. `--roundtrip` verifies visibility through a relay. With `--with OTHER` it checks two named sites, and both ends must have relay configuration.
 
 Flags: `--json`, `--roundtrip`, `--with SITE`. JSON result fields: `site`, `observed_at`, and `checks`; each check has `name`, `ok`, `detail`, and `fix`. On `check_failed` (exit 1), read `detail` and `fix` in the failed entries of `result.checks`. Relay error codes appear in those entries' `detail`. Exit classes include `done`, `usage`, `failed`, `refused`, `unreachable`, and `internal`. Declared envelope error codes include `config_invalid`, `site_unknown`, `identity_mismatch`, `unreachable`, and `check_failed`.
 

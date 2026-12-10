@@ -17,13 +17,17 @@ from . import archive, workdir
 from .manifest import MAX_MANIFEST_BYTES, canonical_json, canonical_path_key, manifest_sha256, parse_manifest
 from .server import OpError
 
+_CROSS_LINK_ERRNO = getattr(errno, "EREMOTEIO", errno.EXDEV)
 HARDLINK_UNSUPPORTED_ERRNOS = {
     errno.EPERM,
     errno.EXDEV,
     errno.EMLINK,
+    _CROSS_LINK_ERRNO,
     getattr(errno, "ENOTSUP", errno.EPERM),
     getattr(errno, "EOPNOTSUPP", errno.EPERM),
 }
+_METHODS = {"file": ("link", "rename", "park_link"), "directory": ("rename", "reserve", "plain_rename")}
+_DIRECTORY_CONFLICT_ERRNOS = {errno.EEXIST, errno.ENOTEMPTY, errno.ENOTDIR}
 _DESTINATION_PERMISSION_ERRNOS = {errno.EACCES, errno.EPERM, errno.EROFS}
 _INTENT_NAME = "intent.json"
 _RECEIPT_NAME = "receipt.json"
@@ -297,7 +301,7 @@ def _load_intent(path):
     }
     if set(value) != required or not _is_integer(value.get("schema")) or value.get("schema") != 1:
         raise OpError("publication_uncertain", "intent record has an unsupported shape")
-    if value.get("shape") not in ("directory", "file") or value.get("method") not in ("rename", "reserve", "link"):
+    if value.get("shape") not in ("directory", "file") or value.get("method") not in _METHODS[value["shape"]]:
         raise OpError("publication_uncertain", "intent record has an unsupported publication method")
     if not _is_integer(value.get("stage_device")) or not _is_integer(value.get("stage_inode")):
         raise OpError("publication_uncertain", "intent stage identity is invalid")
@@ -310,10 +314,14 @@ def _load_intent(path):
         or any(char not in "0123456789abcdef" for char in value["manifest_sha256"])
         or type(value.get("read_only")) is not bool
         or not isinstance(value.get("written_at"), str)
-        or (value["shape"] == "directory" and value["method"] == "link")
-        or (value["shape"] == "file" and value["method"] == "reserve")
     ):
         raise OpError("publication_uncertain", "intent record contains invalid publication fields")
+    if value["method"] == "park_link":
+        try:
+            workdir._validate_attempt(value["attempt"])
+        except OpError as exc:
+            raise OpError("publication_uncertain", "intent attempt ID is invalid") from exc
+        _check_park_destination(value["destination"], value["attempt"])
     reservation = value.get("reservation")
     if reservation is not None and (
         not isinstance(reservation, dict)
@@ -351,7 +359,7 @@ def _load_receipt(path):
     if (
         not isinstance(value.get("attempt"), str)
         or not isinstance(value.get("destination"), str)
-        or value.get("method") not in ("rename", "reserve", "link")
+        or not any(value.get("method") in methods for methods in _METHODS.values())
         or not isinstance(value.get("published_at"), str)
         or not isinstance(value.get("manifest_sha256"), str)
         or len(value["manifest_sha256"]) != 64
@@ -468,6 +476,7 @@ def _write_receipt(work_dir, intent):
         if fd is not None:
             info = _set_published_root_mode(fd, root["mode"])
             _check_published_name(destination, identity)
+        _remove_owned_park(intent)
         receipt = _save_receipt(work_dir, _receipt_document(intent, info, manifest))
         _check_published_name(destination, identity)
         return receipt
@@ -504,38 +513,83 @@ def _repair_published_root_mode(work_dir, destination, info, receipt):
         _check_published_name(destination, identity)
 
 
-def probe(work_dir):
-    """Probe exclusive rename and hard-link support using disposable work names."""
+def _simulate_fs(ctx):
+    test = getattr(ctx, "hello", {}).get("test", {})
+    return isinstance(test, dict) and test.get("fs") == "no_cross_link"
+
+
+def _link(source, destination, simulate_fs):
+    if simulate_fs and os.path.dirname(source) != os.path.dirname(destination):
+        raise OSError(_CROSS_LINK_ERRNO, os.strerror(_CROSS_LINK_ERRNO), destination)
+    os.link(source, destination)
+
+
+def _rename(source, destination, simulate_fs):
+    if simulate_fs and os.path.isdir(source) and os.path.isdir(destination):
+        raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), destination)
+    os.rename(source, destination)
+
+
+def _rename_noreplace(source, destination, simulate_fs):
+    if simulate_fs:
+        raise workdir.ExclusiveRenameUnsupported(errno.EINVAL, os.strerror(errno.EINVAL), destination)
+    workdir.rename_noreplace(source, destination)
+
+
+def _probe_link(source, target, work_dir, simulate_fs):
+    try:
+        _link(source, target, simulate_fs)
+    except OSError as exc:
+        if exc.errno not in HARDLINK_UNSUPPORTED_ERRNOS:
+            raise OpError("no_publication_method", f"cannot probe hard-link support in {work_dir}: {exc}") from exc
+        return False
+    os.unlink(target)
+    return True
+
+
+def probe(work_dir, *, simulate_fs=False):
+    """Probe rename and hard-link support using disposable work names."""
     if not os.path.isdir(work_dir) or os.path.islink(work_dir):
         raise OpError("bad_request", f"work directory is not a real directory: {work_dir}")
     token = secrets.token_hex(8)
     source = os.path.join(work_dir, ".hopcopy-probe-src-" + token)
     target = os.path.join(work_dir, ".hopcopy-probe-dst-" + token)
     link = os.path.join(work_dir, ".hopcopy-probe-link-" + token)
+    subdir_link = os.path.join(target, "link")
+    empty_directory = os.path.join(target, "empty")
     rename_supported = False
-    link_supported = False
     try:
         os.mkdir(source, 0o700)
         try:
-            workdir.rename_noreplace(source, target)
+            _rename_noreplace(source, target, simulate_fs)
             rename_supported = True
         except workdir.ExclusiveRenameUnsupported:
-            rename_supported = False
-        os.rmdir(target if rename_supported else source)
+            os.mkdir(target, 0o700)
+        else:
+            os.mkdir(source, 0o700)
+        os.mkdir(empty_directory, 0o700)
+        replaces_empty = True
+        try:
+            _rename(source, empty_directory, simulate_fs)
+        except OSError as exc:
+            if exc.errno not in (errno.EEXIST, errno.ENOTEMPTY):
+                raise
+            replaces_empty = False
+            os.rmdir(source)
 
         descriptor = os.open(source, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         os.close(descriptor)
-        try:
-            os.link(source, link)
-            link_supported = True
-        except OSError as exc:
-            if exc.errno not in HARDLINK_UNSUPPORTED_ERRNOS:
-                raise OpError("no_publication_method", f"cannot probe hard-link support in {work_dir}: {exc}") from exc
-        return {"exclusive_rename": rename_supported, "hard_link": link_supported}
+        # Try the cross-directory link first so its source has only one name.
+        return {
+            "exclusive_rename": rename_supported,
+            "hard_link": _probe_link(source, subdir_link, work_dir, simulate_fs),
+            "same_dir_link": _probe_link(source, link, work_dir, simulate_fs),
+            "dir_rename_replaces_empty": replaces_empty,
+        }
     except OSError as exc:
         raise OpError("no_publication_method", f"cannot probe publication support in {work_dir}: {exc}") from exc
     finally:
-        for path in (source, target, link):
+        for path in (empty_directory, subdir_link, link, source, target):
             try:
                 info = os.lstat(path)
             except OSError:
@@ -560,22 +614,29 @@ def _check_destination_permission_error(exc, destination):
         raise OpError("destination_not_writable", f"cannot write to destination parent {parent}: {exc}") from exc
 
 
-def _method_for(shape, support, force_method):
+def _method_for(shape, support, force_method=None):
     if force_method is not None:
-        allowed = {"rename", "reserve"} if shape == "directory" else {"link", "rename"}
-        if force_method not in allowed:
+        if force_method not in _METHODS[shape]:
             raise OpError("bad_request", f"force_method is not valid for a {shape}: {force_method!r}")
         if force_method == "rename" and not support["exclusive_rename"]:
             raise OpError("no_publication_method", "exclusive rename is unavailable")
         if force_method == "link" and not support["hard_link"]:
             raise OpError("no_publication_method", "hard links are unavailable")
+        if force_method == "park_link" and not support["same_dir_link"]:
+            raise OpError("no_publication_method", "same-directory hard links are unavailable")
+        if force_method == "plain_rename" and support["dir_rename_replaces_empty"]:
+            raise OpError("no_publication_method", "plain rename can replace empty directories")
         return force_method
     if shape == "directory":
-        return "rename" if support["exclusive_rename"] else "reserve"
+        if support["exclusive_rename"]:
+            return "rename"
+        return "reserve" if support["dir_rename_replaces_empty"] else "plain_rename"
     if support["hard_link"]:
         return "link"
     if support["exclusive_rename"]:
         return "rename"
+    if support["same_dir_link"]:
+        return "park_link"
     raise OpError("no_publication_method", "neither hard links nor exclusive rename are available")
 
 
@@ -611,8 +672,79 @@ def _existing_intent(work_dir, attempt, destination, shape, stage):
     return intent
 
 
-def _publish_existing_attempt(work_dir, intent, checkpoint):
-    stage = intent["stage"]
+def _park_path(destination, attempt):
+    return os.path.join(os.path.dirname(destination), f".hopcopy-{attempt}.park")
+
+
+def _check_park_destination(destination, attempt):
+    park = _park_path(destination, attempt)
+    if os.path.basename(park).casefold() == os.path.basename(destination).casefold():
+        raise OpError("publication_uncertain", "the park name coincides with the destination")
+
+
+def _park_info(park):
+    try:
+        return os.lstat(park)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise OpError("publication_uncertain", f"cannot inspect park path {park}: {exc}") from exc
+
+
+def _owns_stage(info, intent):
+    return info is not None and _identity(info) == (intent["stage_device"], intent["stage_inode"])
+
+
+def _stage_location(intent):
+    if intent["method"] == "park_link":
+        park = _park_path(intent["destination"], intent["attempt"])
+        if _owns_stage(_park_info(park), intent):
+            return park
+    return intent["stage"]
+
+
+def _park_stage(intent, checkpoint, simulate_fs):
+    park = _park_path(intent["destination"], intent["attempt"])
+    if _park_info(park) is not None:
+        raise OpError("publication_uncertain", f"park path already exists: {park}")
+    try:
+        _rename(intent["stage"], park, simulate_fs)
+    except OSError as exc:
+        _check_destination_permission_error(exc, intent["destination"])
+        raise OpError("publication_uncertain", f"cannot park verified stage at {park}: {exc}") from exc
+    checkpoint("ep.parked")
+    return park
+
+
+def _remove_owned_park(intent):
+    if intent["method"] != "park_link":
+        return
+    park = _park_path(intent["destination"], intent["attempt"])
+    if _owns_stage(_park_info(park), intent):
+        try:
+            os.unlink(park)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            raise OpError("publication_uncertain", f"cannot remove park path {park}: {exc}") from exc
+
+
+def _remove_receipted_park(destination, intent, receipt):
+    if receipt["method"] != "park_link":
+        return
+    if (
+        intent is None
+        or intent["method"] != "park_link"
+        or intent["destination"] != destination
+        or receipt["destination"] != destination
+        or intent["attempt"] != receipt["attempt"]
+        or (intent["stage_device"], intent["stage_inode"]) != (receipt["device"], receipt["inode"])
+    ):
+        raise OpError("publication_uncertain", "receipt does not match the park-link intent")
+    _remove_owned_park(intent)
+
+
+def _publish_existing_attempt(work_dir, intent, checkpoint, simulate_fs):
     destination = intent["destination"]
     try:
         current = os.lstat(destination)
@@ -620,25 +752,21 @@ def _publish_existing_attempt(work_dir, intent, checkpoint):
         current = None
     except OSError as exc:
         raise OpError("publication_uncertain", f"cannot inspect destination: {exc}") from exc
-    if current is not None and _identity(current) == (intent["stage_device"], intent["stage_inode"]):
+    if _owns_stage(current, intent):
         receipt = _write_receipt(work_dir, intent)
         checkpoint("ep.receipt_written")
         return {"state": "published", "destination": destination, "method": intent["method"], "receipt": receipt}
-    receipt = _load_receipt(os.path.join(work_dir, _RECEIPT_NAME))
-    if receipt is not None:
-        if current is None or _identity(current) == (receipt["device"], receipt["inode"]):
-            return {"state": "published", "destination": destination, "method": receipt["method"], "receipt": receipt}
-        raise OpError("destination_exists", f"destination no longer belongs to this publication: {destination}")
-
+    stage = _stage_location(intent)
     try:
         stage_info = os.lstat(stage)
     except FileNotFoundError:
         stage_info = None
-    if stage_info is None or _identity(stage_info) != (intent["stage_device"], intent["stage_inode"]):
+    if not _owns_stage(stage_info, intent):
         raise OpError("publication_uncertain", "verified stage is missing or has a different identity")
 
+    method = intent["method"]
     if current is not None:
-        if intent["shape"] == "directory" and stat.S_ISDIR(current.st_mode):
+        if method in ("rename", "reserve") and intent["shape"] == "directory" and stat.S_ISDIR(current.st_mode):
             empty = _same_empty_directory(destination)
             if empty is not None:
                 # With an intent, an empty directory at the target is accepted as
@@ -651,9 +779,6 @@ def _publish_existing_attempt(work_dir, intent, checkpoint):
                 raise OpError("destination_exists", f"destination is no longer an empty reservation: {destination}")
         else:
             raise OpError("destination_exists", f"destination already exists: {destination}")
-    else:
-        method = intent["method"]
-
     if method == "reserve":
         reservation = intent.get("reservation")
         if current is None:
@@ -688,14 +813,23 @@ def _publish_existing_attempt(work_dir, intent, checkpoint):
             # The only replacing rename: its target is the empty directory whose
             # device and inode are recorded in this attempt's intent. The kernel
             # rejects it if the target gained any entries after our inspection.
-            os.rename(stage, destination)
+            _rename(stage, destination, simulate_fs)
         except OSError as exc:
-            if exc.errno in (errno.EEXIST, errno.ENOTEMPTY, errno.ENOTDIR):
+            if exc.errno in _DIRECTORY_CONFLICT_ERRNOS:
                 raise OpError("destination_exists", f"destination is no longer empty: {destination}") from exc
             raise OpError("publication_uncertain", f"cannot publish over reservation {destination}: {exc}") from exc
+    elif method == "plain_rename":
+        _check_destination(destination)
+        try:
+            _rename(stage, destination, simulate_fs)
+        except OSError as exc:
+            _check_destination_permission_error(exc, destination)
+            if exc.errno in _DIRECTORY_CONFLICT_ERRNOS:
+                raise OpError("destination_exists", f"destination already exists: {destination}") from exc
+            raise OpError("publication_uncertain", f"cannot publish {destination}: {exc}") from exc
     elif method == "rename":
         try:
-            workdir.rename_noreplace(stage, destination)
+            _rename_noreplace(stage, destination, simulate_fs)
         except FileExistsError as exc:
             raise OpError("destination_exists", f"destination already exists: {destination}") from exc
         except OSError as exc:
@@ -705,9 +839,14 @@ def _publish_existing_attempt(work_dir, intent, checkpoint):
             if isinstance(exc, workdir.ExclusiveRenameUnsupported):
                 raise OpError("no_publication_method", f"exclusive rename is unavailable: {exc}") from exc
             raise OpError("publication_uncertain", f"cannot publish {destination}: {exc}") from exc
-    elif method == "link":
+    elif method in ("link", "park_link"):
+        if method == "park_link":
+            if stage == intent["stage"]:
+                stage = _park_stage(intent, checkpoint, simulate_fs)
+            if not _owns_stage(_park_info(stage), intent):
+                raise OpError("publication_uncertain", "parked stage is missing or has a different identity")
         try:
-            os.link(stage, destination)
+            _link(stage, destination, simulate_fs)
         except FileExistsError as exc:
             raise OpError("destination_exists", f"destination already exists: {destination}") from exc
         except OSError as exc:
@@ -726,7 +865,17 @@ def _publish_existing_attempt(work_dir, intent, checkpoint):
     return {"state": "published", "destination": destination, "method": intent["method"], "receipt": receipt}
 
 
-def publish(work_dir, attempt, destination, shape, read_only=False, force_method=None, checkpoint=_noop_checkpoint):
+def publish(
+    work_dir,
+    attempt,
+    destination,
+    shape,
+    read_only=False,
+    force_method=None,
+    checkpoint=_noop_checkpoint,
+    *,
+    simulate_fs=False,
+):
     """Publish the verified ``stage`` in a receiver work directory."""
     if shape not in ("directory", "file"):
         raise OpError("bad_request", "shape must be 'directory' or 'file'")
@@ -741,6 +890,9 @@ def publish(work_dir, attempt, destination, shape, read_only=False, force_method
     if receipt is not None:
         if receipt["attempt"] != attempt or receipt["destination"] != destination:
             raise OpError("publication_uncertain", "existing receipt does not belong to this publication request")
+        if receipt["method"] == "park_link":
+            intent = _existing_intent(work_dir, attempt, destination, shape, stage)
+            _remove_receipted_park(destination, intent, receipt)
         try:
             current = os.lstat(destination)
         except FileNotFoundError:
@@ -751,7 +903,7 @@ def publish(work_dir, attempt, destination, shape, read_only=False, force_method
 
     existing_intent = _existing_intent(work_dir, attempt, destination, shape, stage)
     if existing_intent is not None:
-        return _publish_existing_attempt(work_dir, existing_intent, checkpoint)
+        return _publish_existing_attempt(work_dir, existing_intent, checkpoint, simulate_fs)
 
     stage_info = _stage_info(stage, shape)
     manifest = _manifest_for_work_dir(work_dir)
@@ -759,8 +911,10 @@ def publish(work_dir, attempt, destination, shape, read_only=False, force_method
     # Persist exactly the entries and modes that the receiver is about to publish.
     raw_manifest = _write_manifest(os.path.join(work_dir, _MANIFEST_NAME), published_manifest)
     manifest_digest = hashlib.sha256(raw_manifest).hexdigest()
-    support = probe(work_dir)
+    support = probe(work_dir, simulate_fs=simulate_fs)
     method = _method_for(shape, support, force_method)
+    if method == "park_link":
+        _check_park_destination(destination, attempt)
     _check_destination(destination)
     intent = _new_intent(
         work_dir,
@@ -775,7 +929,7 @@ def publish(work_dir, attempt, destination, shape, read_only=False, force_method
     )
     _atomic_json(intent_path, intent, create=True)
     checkpoint("ep.intent_written")
-    return _publish_existing_attempt(work_dir, intent, checkpoint)
+    return _publish_existing_attempt(work_dir, intent, checkpoint, simulate_fs)
 
 
 def reconcile(work_dir, destination, abandon=False, checkpoint=_noop_checkpoint, read_only=False):
@@ -798,21 +952,23 @@ def reconcile(work_dir, destination, abandon=False, checkpoint=_noop_checkpoint,
         return result
 
     if receipt is not None:
-        if current is None or _identity(current) == (receipt["device"], receipt["inode"]):
-            if current is not None and not read_only:
-                try:
+        if not read_only:
+            try:
+                _remove_receipted_park(destination, intent, receipt)
+                if destination_now == "ours":
                     _repair_published_root_mode(work_dir, destination, current, receipt)
-                except OpError as exc:
-                    return answer("uncertain", exc.message, receipt=receipt)
+            except OpError as exc:
+                return answer("uncertain", exc.message, receipt=receipt)
+        if destination_now in ("ours", "absent"):
             return answer("published", "the receipt confirms publication", receipt=receipt)
         return answer("uncertain", "a receipt exists but the destination identity differs", receipt=receipt)
     if intent is None:
         return answer("not_published", "no publication intent is recorded")
+    if intent["destination"] != destination:
+        return answer("uncertain", "the intent belongs to a different destination")
     if current is _DESTINATION_UNREADABLE:
         return answer("uncertain", "the destination cannot be inspected")
-    if current is None:
-        return answer("not_published", "the destination is absent")
-    if _identity(current) == (intent["stage_device"], intent["stage_inode"]):
+    if _owns_stage(current, intent):
         try:
             receipt = None if read_only else _write_receipt(work_dir, intent)
         except OpError as exc:
@@ -825,6 +981,22 @@ def reconcile(work_dir, destination, abandon=False, checkpoint=_noop_checkpoint,
             "the destination is the verified stage; the missing receipt can be restored",
             **({} if receipt is None else {"receipt": receipt}),
         )
+    if abandon and intent["method"] == "park_link":
+        park = _park_path(destination, intent["attempt"])
+        try:
+            _remove_owned_park(intent)
+            if _park_info(park) is not None:
+                try:
+                    stage_info = os.lstat(intent["stage"])
+                except OSError:
+                    stage_info = None
+                if not _owns_stage(stage_info, intent):
+                    return answer("uncertain", f"cannot establish ownership of park path {park}")
+        except OpError as exc:
+            return answer("uncertain", exc.message)
+        return answer("not_published", "the destination does not contain this attempt's verified file")
+    if current is None:
+        return answer("not_published", "the destination is absent")
 
     reservation = intent.get("reservation")
     if reservation is not None:
@@ -840,18 +1012,22 @@ def reconcile(work_dir, destination, abandon=False, checkpoint=_noop_checkpoint,
                 return answer("not_published", "the recorded empty reservation was removed")
             return answer("not_published", "the recorded empty reservation is still present")
 
-    stage_path = intent.get("stage")
     try:
+        stage_path = _stage_location(intent)
         stage_info = os.lstat(stage_path)
+    except OpError as exc:
+        return answer("uncertain", exc.message)
     except OSError:
         stage_info = None
-    stage_is_ours = stage_info is not None and _identity(stage_info) == (
-        intent["stage_device"],
-        intent["stage_inode"],
-    )
-    if intent.get("reservation") is None and stat.S_ISDIR(current.st_mode) and not os.listdir(destination):
+    if (
+        intent["method"] not in ("plain_rename", "park_link")
+        and reservation is None
+        and _same_empty_directory(destination) is not None
+    ):
         return answer("not_published", "an empty directory may be a reservation", reservation_candidate=True)
-    if stage_is_ours:
+    if _owns_stage(stage_info, intent):
+        if abandon and intent["method"] == "plain_rename":
+            return answer("not_published", "this attempt's verified directory is still at the stage path")
         return answer(
             "conflict",
             "the destination exists while this attempt's verified stage is still present",
@@ -933,7 +1109,7 @@ def _arguments(args, required, optional=()):
 def _publish_probe_op(args, ctx):
     args = _arguments(args, ("work_dir",))
     with workdir.operation_lock(args["work_dir"]):
-        return probe(args["work_dir"])
+        return probe(args["work_dir"], simulate_fs=_simulate_fs(ctx))
 
 
 def _publish_op(args, ctx):
@@ -951,6 +1127,7 @@ def _publish_op(args, ctx):
             args["read_only"],
             method,
             checkpoint=ctx.checkpoint,
+            simulate_fs=_simulate_fs(ctx),
         )
 
 

@@ -1,12 +1,13 @@
 # Copyright (C) 2026 Feng Lin
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-"""Read-only site observations performed on an endpoint."""
+"""Site observations and filesystem probes performed on an endpoint."""
 
 import os
 import pwd
 import sys
 
+from . import publish
 from .server import OpError, endpoint_home
 from .workdir import resolve_path as _resolve
 
@@ -80,7 +81,7 @@ def _facts_for_parent(setting, path, roots):
 
 
 def site_facts(args, ctx):
-    """Return identity, interpreter and work-parent facts without writing."""
+    """Return identity, interpreter and work-parent facts, including publication support."""
     if not isinstance(args, dict):
         raise OpError("bad_request", "site_facts arguments must be an object")
     parents = args.get("parents")
@@ -110,7 +111,16 @@ def site_facts(args, ctx):
         if error is not None:
             parent_facts.append({"setting": setting, "error": error})
             continue
-        parent_facts.append(_facts_for_parent(setting, path, resolved_roots))
+        facts = _facts_for_parent(setting, path, resolved_roots)
+        if not facts.get("error") and (facts["writable"] or facts["creatable"]) and facts["synced_root"] is None:
+            try:
+                probe_path = os.path.realpath(facts["probe_path"])
+                support = publish.probe(probe_path, simulate_fs=publish._simulate_fs(ctx))
+                facts["directory_method"] = publish._method_for("directory", support)
+                facts["file_method"] = publish._method_for("file", support)
+            except OpError as exc:
+                facts["publication_error"] = exc.message
+        parent_facts.append(facts)
 
     version = sys.version_info
     return {

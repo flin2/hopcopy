@@ -11,6 +11,7 @@ from typing import Any
 from .common.output import ToolError, observed_at
 from .endpoint import owns as endpoint_owns
 from .endpoint import paths as endpoint_paths
+from .endpoint.publish import _park_path
 from .endpoint.server import OpError
 from .plan import _SITE_OPERAND, _load_config, _local_site, _operand_site
 from .records import scan_attempts
@@ -49,16 +50,20 @@ def _record_candidates(records: list[dict[str, Any]], site: str) -> list[dict[st
                 }
             )
         if record["destination"]["site"] == site and _unsettled_destination(record):
-            candidates.append(
-                {
-                    "attempt": attempt,
-                    "created_at": created_at,
-                    "kind": "destination",
-                    "role": None,
-                    "evidence": "records",
-                    "location": record["destination"]["path"],
-                }
-            )
+            destination = record["destination"]["path"]
+            candidate = {
+                "attempt": attempt,
+                "created_at": created_at,
+                "kind": "destination",
+                "role": None,
+                "evidence": "records",
+                "location": destination,
+            }
+            candidates.append(candidate)
+            if record["publication"]["method"] == "park_link":
+                candidates.append(
+                    {**candidate, "kind": "park", "role": "receiver", "location": _park_path(destination, attempt)}
+                )
     return candidates
 
 

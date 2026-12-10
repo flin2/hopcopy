@@ -353,6 +353,19 @@ def _parent_check(site: Site, index: int, setting: str, facts: dict[str, Any]) -
         f"{path} (device={device}, free_bytes={free_bytes}, free_inodes={free_inodes}, synced_root={synced_root!r})"
     )
     usable = (facts.get("writable") is True or facts.get("creatable") is True) and synced_root is None
+    if usable:
+        file_method = facts.get("file_method")
+        directory_method = facts.get("directory_method")
+        detail += (
+            f" (file publication={file_method or 'unavailable'}, "
+            f"directory publication={directory_method or 'unavailable'})"
+        )
+        if file_method is None or directory_method is None:
+            error = facts.get("publication_error")
+            if error is not None:
+                detail += f" ({error})"
+            fix = f"choose a filesystem with supported publication methods in [work] parents in {site.path}"
+            return _check(name, False, detail, fix)
     if synced_root is not None:
         fix = f"move it outside {synced_root}"
     else:

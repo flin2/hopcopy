@@ -6,10 +6,12 @@ import os
 import pwd
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 import hopcopy.endpoint as endpoint_package
+from hopcopy import sitecmd
 from hopcopy.cli import main
 from hopcopy.common.session import Session, endpoint_modules
 from hopcopy.common.transport import LocalProcessTransport
@@ -246,6 +248,34 @@ def test_site_check_in_process_transport_and_direct_main(tool_env, monkeypatch, 
         monkeypatch.setenv(name, tool_env[name])
     assert main(["site", "check", "cluster1", "--json"]) == 0
     assert json.loads(capsys.readouterr().out)["ok"] is True
+
+
+def test_site_check_fails_parent_without_a_file_publication_method(tool_env, monkeypatch, capsys):
+    parent = Path(tool_env["HOME"]) / "parent"
+    parent.mkdir()
+    _write_work_site(tool_env, parents=[str(parent)], alias="local")
+
+    def request(op, _args):
+        assert op == "site_facts"
+        return {
+            "python": "3.8.0",
+            "parents": [{"path": str(parent), "writable": True, "directory_method": "reserve"}],
+        }
+
+    session = SimpleNamespace(
+        hello={"user": pwd.getpwuid(os.getuid()).pw_name, "host": "local"}, request=request, close=lambda: None
+    )
+    monkeypatch.setattr(sitecmd, "open_endpoint_session", lambda _site, _config: session)
+
+    assert main(["site", "check", "cluster1", "--json"]) == 1
+
+    envelope = json.loads(capsys.readouterr().out)
+    assert envelope["error"]["code"] == "check_failed"
+    check = envelope["result"]["checks"][-1]
+    assert (check["name"], check["ok"]) == ("work.parents[0]", False)
+    assert "file publication=unavailable" in check["detail"]
+    assert "directory publication=reserve" in check["detail"]
+    assert check["fix"]
 
 
 @pytest.mark.sshd

@@ -1,6 +1,6 @@
 # Checkpoints
 
-These 32 checkpoint names are frozen and used only by the test switch `HOPCOPY_TEST=checkpoint=NAME`, which stops the controller or endpoint process with exit 86 at the named moment.
+These 33 checkpoint names are frozen and used only by the test switch `HOPCOPY_TEST=checkpoint=NAME`, which stops the controller or endpoint process with exit 86 at the named moment.
 
 | Name | Guards the moment | Route | Shape | Condition |
 | --- | --- | --- | --- | --- |
@@ -27,7 +27,8 @@ These 32 checkpoint names are frozen and used only by the test switch `HOPCOPY_T
 | `ep.intent_written` | Intent written; destination untouched | both | both | |
 | `ep.reserved` | Empty reservation directory created; not recorded in the intent | both | dir | reservation method |
 | `ep.reservation_recorded` | Reservation recorded; stage not renamed | both | dir | reservation method |
-| `ep.published_unreceipted` | Rename or link done; receipt not written | both | both | |
+| `ep.parked` | Verified file renamed into the destination directory under its park name; not linked | both | file | park-link method |
+| `ep.published_unreceipted` | Rename or link done; receipt not written; under `park_link`, the park name may remain | both | both | |
 | `ep.receipt_written` | Receipt written; reply not sent | both | both | |
 | `ctl.published_done` | Endpoint reported publication; phase not saved | both | both | |
 | `ctl.published_saved` | `published` saved | both | both | |

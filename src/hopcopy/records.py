@@ -197,8 +197,8 @@ def _validate_record(record: Any) -> dict[str, Any]:
 
     publication = _mapping(value["publication"], "record.publication")
     _required(publication, ("method", "state", "destination", "receipt"), "record.publication")
-    if publication["method"] not in (None, "rename", "reserve", "link"):
-        raise ValueError("record.publication.method must be rename, reserve, link, or null")
+    if publication["method"] not in (None, "rename", "reserve", "link", "park_link", "plain_rename"):
+        raise ValueError("record.publication.method must be rename, reserve, link, park_link, plain_rename, or null")
     if publication["state"] not in PUBLICATION_STATES:
         raise ValueError(f"record.publication.state must be one of {PUBLICATION_STATES!r}")
     _text(publication["destination"], "record.publication.destination", nullable=True)

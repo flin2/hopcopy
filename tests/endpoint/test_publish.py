@@ -34,13 +34,25 @@ class _Context:
 
 @pytest.mark.parametrize(
     ("shape", "method"),
-    [("directory", "reserve"), ("directory", "rename"), ("file", "link"), ("file", "rename")],
+    [
+        ("directory", "reserve"),
+        ("directory", "rename"),
+        ("directory", "plain_rename"),
+        ("file", "link"),
+        ("file", "rename"),
+        ("file", "park_link"),
+    ],
 )
 def test_plan_probe_honors_shape_compatible_publication_test_switch(tmp_path, monkeypatch, shape, method):
     monkeypatch.setattr(
         ops_module.publish,
         "probe",
-        lambda _parent: {"exclusive_rename": True, "hard_link": True},
+        lambda _parent, **_kwargs: {
+            "exclusive_rename": True,
+            "hard_link": True,
+            "same_dir_link": True,
+            "dir_rename_replaces_empty": method != "plain_rename",
+        },
     )
     context = _Context()
     context.hello["test"]["publish_method"] = method
@@ -50,13 +62,17 @@ def test_plan_probe_honors_shape_compatible_publication_test_switch(tmp_path, mo
     assert result["method"] == method
 
 
-@pytest.mark.parametrize(("shape", "method"), [("directory", "link"), ("file", "reserve"), ("file", "unknown")])
-def test_plan_probe_rejects_invalid_publication_test_switch(tmp_path, monkeypatch, shape, method):
-    monkeypatch.setattr(
-        ops_module.publish,
-        "probe",
-        lambda _parent: {"exclusive_rename": True, "hard_link": True},
-    )
+@pytest.mark.parametrize(
+    ("shape", "method"),
+    [
+        ("directory", "link"),
+        ("directory", "park_link"),
+        ("file", "reserve"),
+        ("file", "plain_rename"),
+        ("file", "unknown"),
+    ],
+)
+def test_plan_probe_rejects_invalid_publication_test_switch(tmp_path, shape, method):
     context = _Context()
     context.hello["test"]["publish_method"] = method
 
@@ -113,8 +129,134 @@ def test_probe_reports_supported_publication_methods(tmp_path):
 
     result = publish_module.probe(str(work))
 
-    assert result == {"exclusive_rename": True, "hard_link": True}
+    assert result == {
+        "exclusive_rename": True,
+        "hard_link": True,
+        "same_dir_link": True,
+        "dir_rename_replaces_empty": True,
+    }
     assert sorted(path.name for path in work.iterdir()) == [".hopcopy-owner", ".op.lock"]
+
+
+def test_probe_reports_measured_filesystem_restrictions(tmp_path):
+    assert publish_module.probe(tmp_path, simulate_fs=True) == {
+        "exclusive_rename": False,
+        "hard_link": False,
+        "same_dir_link": True,
+        "dir_rename_replaces_empty": False,
+    }
+    assert not list(tmp_path.iterdir())
+
+
+def test_probe_checks_directory_replacement_across_directories(tmp_path, monkeypatch):
+    rename = os.rename
+
+    def rename_without_cross_directory_replacement(source, destination):
+        if os.path.dirname(source) != os.path.dirname(destination) and os.path.isdir(destination):
+            raise FileExistsError(errno.EEXIST, "cross-directory replacement refused", destination)
+        rename(source, destination)
+
+    monkeypatch.setattr(os, "rename", rename_without_cross_directory_replacement)
+
+    assert not publish_module.probe(tmp_path)["dir_rename_replaces_empty"]
+    assert not list(tmp_path.iterdir())
+
+
+def test_park_link_refuses_an_occupied_park_path(tmp_path):
+    work, _source, stage, _manifest = _file_work(tmp_path)
+    destination = tmp_path / "destination"
+    park = tmp_path / f".hopcopy-{ATTEMPT}.park"
+    park.write_bytes(b"unrelated")
+
+    with pytest.raises(OpError) as raised:
+        _publish(work, destination, "file", force_method="park_link")
+
+    assert raised.value.code == "publication_uncertain"
+    assert not destination.exists()
+    assert stage.read_bytes() == b"payload"
+    assert publish_module.reconcile(work, destination, abandon=True)["state"] == "not_published"
+    assert park.read_bytes() == b"unrelated"
+
+
+def test_park_link_refuses_to_use_the_destination_as_the_park_name(tmp_path):
+    work, _source, stage, _manifest = _file_work(tmp_path)
+    destination = tmp_path / f".hopcopy-{ATTEMPT}.park"
+
+    with pytest.raises(OpError, match="park name coincides with the destination"):
+        _publish(work, destination, "file", force_method="park_link")
+
+    assert not destination.exists()
+    assert stage.read_bytes() == b"payload"
+
+
+@pytest.mark.parametrize("checkpoint", ["ep.parked", "ep.published_unreceipted"])
+def test_park_link_abandon_refuses_a_device_mismatch(tmp_path, monkeypatch, checkpoint):
+    work, _source, stage, _manifest = _file_work(tmp_path)
+    destination = tmp_path / "destination"
+    park = tmp_path / f".hopcopy-{ATTEMPT}.park"
+
+    def stop(name):
+        if name == checkpoint:
+            raise RuntimeError("stop")
+
+    with pytest.raises(RuntimeError, match="stop"):
+        _publish(work, destination, "file", force_method="park_link", checkpoint=stop)
+    assert not stage.exists()
+
+    with monkeypatch.context() as patched:
+        patched.setattr(publish_module, "_identity", lambda info: (info.st_dev + 1, info.st_ino))
+        result = publish_module.reconcile(work, destination, abandon=True)
+
+    assert result["state"] == "uncertain"
+    assert str(park) in result["detail"]
+    assert park.read_bytes() == b"payload"
+    if checkpoint == "ep.parked":
+        assert publish_module.reconcile(work, destination, abandon=True)["state"] == "not_published"
+        assert not park.exists()
+        assert not destination.exists()
+    else:
+        assert destination.read_bytes() == b"payload"
+
+
+@pytest.mark.parametrize("settle", ["publish", "reconcile"])
+@pytest.mark.parametrize("owned_park", [True, False])
+def test_receipted_park_link_removes_only_an_owned_park_name(tmp_path, settle, owned_park):
+    work, _source, _stage, _manifest = _file_work(tmp_path)
+    destination = tmp_path / "destination"
+    result = _publish(work, destination, "file", force_method="park_link")
+    park = tmp_path / f".hopcopy-{ATTEMPT}.park"
+    if owned_park:
+        os.link(destination, park)
+    else:
+        park.write_bytes(b"unrelated")
+
+    read_only = publish_module.reconcile(work, destination, read_only=True)
+    assert read_only["state"] == "published" and park.exists()
+    if settle == "publish":
+        settled = _publish(work, destination, "file")
+    else:
+        settled = publish_module.reconcile(work, destination)
+    assert settled["receipt"] == result["receipt"]
+    assert park.exists() != owned_park
+    if not owned_park:
+        assert park.read_bytes() == b"unrelated"
+
+
+def test_plain_rename_leaves_a_directory_that_appears_after_intent(tmp_path):
+    work, _source, stage, _manifest = _directory_work(tmp_path)
+    destination = tmp_path / "destination"
+
+    def create_conflict(name):
+        if name == "ep.intent_written":
+            destination.mkdir()
+
+    with pytest.raises(OpError) as raised:
+        publish_module.publish(work, ATTEMPT, destination, "directory", checkpoint=create_conflict, simulate_fs=True)
+
+    assert raised.value.code == "destination_exists"
+    assert list(destination.iterdir()) == []
+    assert stage.is_dir()
+    assert publish_module.reconcile(work, destination)["state"] == "conflict"
 
 
 def test_file_publishes_by_hard_link_with_intent_and_receipt(tmp_path):
@@ -258,7 +400,9 @@ def test_file_with_no_owner_read_bit_is_hashed_before_final_mode_is_set(tmp_path
 def test_file_falls_back_to_exclusive_rename_without_hard_links(tmp_path, monkeypatch):
     work, _source, stage, _manifest = _file_work(tmp_path)
     destination = tmp_path / "destination"
-    monkeypatch.setattr(publish_module, "probe", lambda _work: {"exclusive_rename": True, "hard_link": False})
+    monkeypatch.setattr(
+        publish_module, "probe", lambda _work, **_kwargs: {"exclusive_rename": True, "hard_link": False}
+    )
 
     result = _publish(work, destination, "file")
 
@@ -308,7 +452,11 @@ def test_reservation_rename_refuses_a_directory_that_gains_content(tmp_path):
 def test_file_publication_fails_closed_when_no_method_is_supported(tmp_path, monkeypatch):
     work, _source, _stage, _manifest = _file_work(tmp_path)
     destination = tmp_path / "destination"
-    monkeypatch.setattr(publish_module, "probe", lambda _work: {"exclusive_rename": False, "hard_link": False})
+    monkeypatch.setattr(
+        publish_module,
+        "probe",
+        lambda _work, **_kwargs: {"exclusive_rename": False, "hard_link": False, "same_dir_link": False},
+    )
 
     with pytest.raises(OpError) as raised:
         _publish(work, destination, "file")

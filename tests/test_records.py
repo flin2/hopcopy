@@ -204,4 +204,4 @@ def test_checkpoint_names_match_public_document(isolated_environment):
     document = Path(__file__).parents[1] / "docs" / "checkpoints.md"
     names = re.findall(r"^\| `((?:ctl|ep)\.[^`]+)` \|", document.read_text(encoding="utf-8"), re.MULTILINE)
     assert names == list(ALL)
-    assert len(names) == 32
+    assert len(names) == 33

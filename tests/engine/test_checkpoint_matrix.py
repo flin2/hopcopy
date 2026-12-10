@@ -48,6 +48,7 @@ CHECKPOINT_RULES = (
     ("ep.intent_written", "both", "both", ""),
     ("ep.reserved", "both", "dir", "reservation method"),
     ("ep.reservation_recorded", "both", "dir", "reservation method"),
+    ("ep.parked", "both", "file", "park-link method"),
     ("ep.published_unreceipted", "both", "both", ""),
     ("ep.receipt_written", "both", "both", ""),
     ("ctl.published_done", "both", "both", ""),
@@ -62,6 +63,14 @@ DIRECTIONS = ("push", "pull", "site-to-site")
 ROUTES = ("direct", "relay")
 SHAPES = ("directory", "file")
 METHODS = ("rename", "reserve")
+FALLBACK_METHODS = {"directory": "plain_rename", "file": "park_link"}
+FALLBACK_CHECKPOINTS = {
+    "ep.intent_written",
+    "ep.parked",
+    "ep.published_unreceipted",
+    "ep.receipt_written",
+    "ctl.published_done",
+}
 EARLY_CHECKPOINTS = {"ctl.request_saved", "ctl.attempt_saved", "ctl.credentials_saved"}
 
 
@@ -78,11 +87,19 @@ def _readme_checkpoint_rows() -> list[tuple[str, str, str, str]]:
 
 def _cells() -> list[tuple[str, str, str, str, str]]:
     cells = []
+    fallbacks = []
     route_names = {"D": "direct", "R": "relay", "both": "both"}
     shape_names = {"dir": "directory", "file": "file", "both": "both"}
     for name, route_rule, shape_rule, condition in CHECKPOINT_RULES:
         applicable_routes = ROUTES if route_names[route_rule] == "both" else (route_names[route_rule],)
         applicable_shapes = SHAPES if shape_names[shape_rule] == "both" else (shape_names[shape_rule],)
+        if name in FALLBACK_CHECKPOINTS:
+            for route in applicable_routes:
+                direction = "pull" if route == "direct" else "push"
+                for shape in applicable_shapes:
+                    fallbacks.append((name, direction, route, shape, FALLBACK_METHODS[shape]))
+        if condition == "park-link method":
+            continue
         for direction in DIRECTIONS:
             for route in applicable_routes:
                 if name in EARLY_CHECKPOINTS:
@@ -94,7 +111,7 @@ def _cells() -> list[tuple[str, str, str, str, str]]:
                         methods = ("rename",)
                     for method in methods:
                         cells.append((name, direction, route, shape, method))
-    return cells
+    return cells + fallbacks
 
 
 CELLS = _cells()
@@ -202,10 +219,13 @@ def _assert_no_work_artifacts(homes: dict[str, Path], attempt: str) -> None:
     for home in homes.values():
         for path in home.rglob("*"):
             assert path.name not in {".hopcopy-owner", ".removing", "stage"}, path
+            assert path.name != f".hopcopy-{attempt}.park", path
             assert not path.name.startswith(attempt + "."), path
 
 
-def _assert_completed(env, homes, source, destination, source_before, manifest, attempt, relay_root=None):
+def _assert_completed(
+    env, homes, source, destination, source_before, manifest, attempt, relay_root=None, *, method=None
+):
     assert _object_snapshot(source) == source_before
     assert _object_snapshot(destination) == _expected_snapshot_from_source(source, manifest)
 
@@ -220,6 +240,8 @@ def _assert_completed(env, homes, source, destination, source_before, manifest, 
     assert attempt_dirs[0].name == attempt
     record = json.loads((attempt_dirs[0] / "record.json").read_text(encoding="utf-8"))
     assert record["phase"] == "cleaned"
+    if method in FALLBACK_METHODS.values():
+        assert record["publication"]["method"] == method
     journal = [json.loads(line) for line in (state / "journal.jsonl").read_text(encoding="utf-8").splitlines()]
     assert len(journal) == 1 and journal[0]["attempt"] == attempt
     _assert_no_work_artifacts(homes, attempt)
@@ -282,8 +304,11 @@ def test_checkpoint_matrix_cell(tmp_path, standin_relay, cell):
     read_only = CELLS.index(cell) % 4 == 0
     args = _copy_args(source_site, destination_site, source, destination, request_id, read_only)
     switch = [f"checkpoint={name}"]
-    if method == "reserve":
-        switch.append("publish_method=reserve")
+    if method != "rename":
+        switch.append(f"publish_method={method}")
+    fs_switch = "fs=no_cross_link" if method in FALLBACK_METHODS.values() else None
+    if fs_switch is not None:
+        switch.append(fs_switch)
     if route == "relay":
         switch.append("nonce_min_bytes=0")
     source_before = _object_snapshot(source)
@@ -317,7 +342,7 @@ def test_checkpoint_matrix_cell(tmp_path, standin_relay, cell):
         else:
             assert _object_snapshot(destination) == destination_before_retry, cell
 
-    resumed = run_tool(["resume", attempt, "--json"], env=env, transports=transports)
+    resumed = run_tool(["resume", attempt, "--json"], env=env, transports=transports, test=fs_switch)
     assert resumed.returncode == 0, (cell, resumed.stdout, resumed.stderr)
     third = run_tool([*args, "--json"], env=env, transports=transports)
     assert third.returncode == 0, (cell, third.stdout, third.stderr)
@@ -332,6 +357,7 @@ def test_checkpoint_matrix_cell(tmp_path, standin_relay, cell):
         manifest,
         attempt,
         standin_relay.backing if route == "relay" else None,
+        method=method,
     )
 
 
