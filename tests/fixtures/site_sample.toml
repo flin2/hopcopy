@@ -1,0 +1,36 @@
+schema = 1
+
+[site]
+key = "cluster1"
+title = "Example University HPC"
+user = "alice"                        # expected account, asserted on every session
+hostnames = ["login*.cluster1.example.edu"]
+verified = "2026-12-05"
+
+[ssh]
+alias = "cluster1"                    # default; config.toml maps a workstation's own alias
+login_shell = false
+python = "/usr/bin/python3"           # 3.8 or newer; runs every shipped script
+
+[work]
+parents = ["/scratch/$USER/transfer-work", "$HOME/.cache/hopcopy-work"]   # one per filesystem; never beside user data
+synced_roots = []                     # destinations inside these are staged outside them
+
+[route]
+direct = "small"                      # small | allowed | never
+direct_max_bytes = 1048576            # this site's threshold for the direct route
+fallback = "evidence"                 # evidence | never
+
+[relay]                               # optional; without it every payload goes directly
+rclone = "/usr/bin/rclone"
+config = "$HOME/.config/rclone/rclone.conf"
+remote = "relay-remote"
+root = "relay"                        # HopCopy's own prefix; objects at ROOT/ATTEMPT/payload
+require_encrypted_config = true       # recommended
+credential = { command = ["pass", "show", "rclone/config"], timeout_seconds = 20 }
+# unlock_command = [...]              # optional; run interactively by "site unlock"
+# args = ["--drive-chunk-size", "64M"]  # optional provider flags, added to every rclone call
+
+# [relay.secrets]                     # optional: settings of the remote that are kept out of the rclone configuration
+# password  = { command = ["pass", "show", "rclone/crypt-password"], obscure = true }
+# password2 = { command = ["pass", "show", "rclone/crypt-salt"], obscure = true }

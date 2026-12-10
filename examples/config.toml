@@ -1,0 +1,17 @@
+confirm_above_bytes = 21474836480 # Require --yes-large above this size.
+
+[alias]
+# The workstation's own site must map to local.
+workstation = "local" # This workstation is an endpoint in process.
+# The value is this workstation's SSH config alias for cluster1.
+cluster1 = "cluster1" # SSH config alias for the first example site.
+# A second example site uses its own SSH config alias.
+cluster2 = "cluster2" # SSH config alias for the second example site.
+
+[history]
+# Omit log_days to keep verbose logs indefinitely; set a positive number to expire them.
+# log_days = 30
+
+[guard]
+# Site keys protected from direct transfer commands in agent hooks.
+sites = ["cluster1", "cluster2"] # Protect these site keys in guard decisions.

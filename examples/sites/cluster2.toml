@@ -1,0 +1,23 @@
+schema = 1 # Required site-file schema version.
+
+[site]
+key = "cluster2" # Must match this site's filename.
+title = "Example cluster 2" # Human-readable site title.
+user = "alice" # Expected remote account.
+hostnames = ["login*.cluster2.example.org"] # Expected fully qualified hostname patterns.
+verified = "2026-12-07" # Date these site facts were checked.
+
+[ssh]
+alias = "cluster2" # Default SSH config alias; config.toml can override it.
+fresh_login = false # Do not force a fresh SSH login for each session.
+login_shell = false # Run endpoint commands without a login shell.
+python = "python3" # Endpoint interpreter, Python 3.8 or newer.
+
+[work]
+parents = ["/scratch/alice/hopcopy-work", "/home/alice/.cache/hopcopy-work"] # Work parents, one per filesystem.
+synced_roots = [] # No synchronized roots in this example.
+
+[route]
+direct = "small" # Allow ordinary direct copies up to the configured threshold.
+direct_max_bytes = 1048576 # Direct-transfer threshold in bytes.
+fallback = "evidence" # Permit direct resume after a recorded relay failure.

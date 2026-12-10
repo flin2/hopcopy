@@ -1,0 +1,73 @@
+# Copyright (C) 2026 Feng Lin
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Tests
+
+# Linux runs on every push to work-p and main-p and on pull requests. macOS runs only on main-p and on a manual run. The repository variables LINUX_RUNS_ON and MACOS_RUNS_ON (each a JSON list of labels, such as a self-hosted runner's) choose the runners; unset, the jobs use GitHub's ubuntu-latest and macos-latest, which private repositories pay for, macOS at ten times the Linux rate. Set them on a private repository only.
+# The checkpoint matrix (about 15 minutes) and the stage sight gate's 2 GiB relay copy (about 6.5 GB of disk) run only in those full runs; each stage gate also runs them on the development machine.
+on:
+  push:
+    branches: [work-p, main-p]
+    paths-ignore: ["_plan/**", "_private/**", "CHANGELOG.md", "AGENTS.md", "CLAUDE.md", "issues/**"]
+  pull_request:
+    paths-ignore: ["_plan/**", "_private/**", "CHANGELOG.md", "AGENTS.md", "CLAUDE.md", "issues/**"]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ${{ matrix.os == 'macos' && fromJSON(vars.MACOS_RUNS_ON || '"macos-latest"') || fromJSON(vars.LINUX_RUNS_ON || '"ubuntu-latest"') }}
+    # A full run includes the checkpoint matrix and needs about 18 minutes; every other run stops at 15.
+    timeout-minutes: ${{ (github.ref == 'refs/heads/main-p' || github.event_name == 'workflow_dispatch') && 30 || 15 }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON((github.ref == 'refs/heads/main-p' || github.event_name == 'workflow_dispatch') && '["linux", "macos"]' || '["linux"]') }}
+    env:
+      FULL_RUN: ${{ (github.ref == 'refs/heads/main-p' || github.event_name == 'workflow_dispatch') && 'true' || 'false' }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - uses: astral-sh/setup-uv@v6
+      - name: Install Python 3.8 for endpoint checks
+        run: uv python install 3.8
+      - name: Install rclone for the relay tests (Linux)
+        if: runner.os == 'Linux'
+        # The current release, first on PATH and without sudo: a distribution's rclone can be too old (Debian 13 ships 1.60; configuration encryption needs 1.64).
+        run: |
+          case "$(uname -m)" in x86_64) arch=amd64 ;; aarch64) arch=arm64 ;; *) arch="$(uname -m)" ;; esac
+          dir="$RUNNER_TEMP/rclone"
+          mkdir -p "$dir"
+          curl -fsSL -o "$dir/rclone.zip" "https://downloads.rclone.org/rclone-current-linux-$arch.zip"
+          python3 -m zipfile -e "$dir/rclone.zip" "$dir"
+          install -m 755 "$dir"/rclone-*-linux-"$arch"/rclone "$dir/rclone"
+          echo "$dir" >> "$GITHUB_PATH"
+      - name: Install rclone for the relay tests (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          if ! command -v brew >/dev/null && [ -x /opt/homebrew/bin/brew ]; then
+            echo /opt/homebrew/bin >> "$GITHUB_PATH"
+            export PATH="/opt/homebrew/bin:$PATH"
+          fi
+          command -v rclone >/dev/null || brew install rclone
+      - name: Show test tools
+        run: rclone version | head -1; command -v sshd || ls /usr/sbin/sshd || true
+      - name: Install project and development tools
+        run: uv sync
+      - name: Run tests
+        run: |
+          if [ "$FULL_RUN" = true ]; then
+            uv run pytest -q --timeout=120
+          else
+            uv run pytest -q --timeout=120 --ignore=tests/engine/test_checkpoint_matrix.py --deselect tests/engine/test_sight.py::test_large_relay_copy_is_followed_live_from_second_process
+          fi
+      - name: Check lint
+        run: uv run ruff check
+      - name: Check formatting
+        run: uv run ruff format --check

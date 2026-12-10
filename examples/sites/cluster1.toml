@@ -1,0 +1,32 @@
+schema = 1 # Required site-file schema version.
+
+[site]
+key = "cluster1" # Must match this site's filename.
+title = "Example cluster 1" # Human-readable site title.
+user = "alice" # Expected remote account.
+hostnames = ["login*.cluster1.example.org"] # Expected fully qualified hostname patterns.
+verified = "2026-12-07" # Date these site facts were checked.
+
+[ssh]
+alias = "cluster1" # Default SSH config alias; config.toml can override it.
+fresh_login = false # Do not force a fresh SSH login for each session.
+login_shell = false # Run endpoint commands without a login shell.
+python = "python3" # Endpoint interpreter, Python 3.8 or newer.
+
+[work]
+parents = ["/scratch/alice/hopcopy-work", "/home/alice/.cache/hopcopy-work"] # Work parents, one per filesystem.
+synced_roots = [] # No synchronized roots in this example.
+
+[route]
+direct = "small" # Allow ordinary direct copies up to the configured threshold.
+direct_max_bytes = 1048576 # Direct-transfer threshold in bytes.
+fallback = "evidence" # Permit direct resume after a recorded relay failure.
+
+[relay]
+rclone = "/usr/bin/rclone" # Absolute path to the executable on this endpoint.
+config = "/home/alice/.config/rclone/rclone.conf" # Absolute, owned mode-600 config path.
+remote = "standin" # Rclone remote name, without a colon.
+root = "hopcopy" # Relative prefix for HopCopy's relay objects.
+require_encrypted_config = true # Require rclone config encryption.
+credential = { command = ["pass", "show", "rclone/config"], timeout_seconds = 20 } # Supply the config password.
+args = [] # Optional safe provider arguments added to rclone calls.

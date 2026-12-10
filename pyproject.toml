@@ -1,0 +1,49 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hopcopy"
+dynamic = ["version"]
+description = "A command-line tool for copying files between configured sites."
+requires-python = ">=3.11"
+license = "GPL-3.0-or-later"
+license-files = ["LICENSE"]
+dependencies = []
+
+[project.scripts]
+hopcopy = "hopcopy.cli:main"
+
+[dependency-groups]
+dev = ["pytest", "pytest-timeout", "ruff"]
+
+[tool.setuptools.dynamic]
+version = { attr = "hopcopy.__version__" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+hopcopy = ["agent-guidance.md"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra --strict-markers"
+pythonpath = [".", "tests"]
+markers = [
+    "sshd: requires ssh, ssh-keygen, and sshd",
+    "rclone: requires the rclone executable",
+    "site: requires access to a real site and --run-site",
+]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 120
+src = ["src", "tests"]
+extend-exclude = ["tests/public_boundary.py"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B"]
+
+[tool.ruff.per-file-target-version]
+"src/hopcopy/endpoint/**" = "py38"
