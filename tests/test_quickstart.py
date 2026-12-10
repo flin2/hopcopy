@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-import json
 import os
 import pwd
 import re
@@ -87,7 +86,10 @@ def _write_standin_config(home: Path) -> Path:
 @pytest.mark.rclone
 def test_readme_quickstart_as_written(tmp_path: Path, request: pytest.FixtureRequest) -> None:
     blocks = _quickstart_blocks()
-    assert len(blocks) == 2, f"expected the README quick start's two shell blocks, found {len(blocks)}"
+    # Steps 1 and 2 make the direct copy; step 3's three blocks share variables and make the relay copy.
+    assert len(blocks) == 5, f"expected the README quick start's five shell blocks, found {len(blocks)}"
+    direct_script = "\n".join(blocks[:2])
+    relay_script = "\n".join(blocks[2:])
 
     real_home = Path(pwd.getpwuid(os.getuid()).pw_dir)
     real_home_before = _real_home_state(real_home)
@@ -160,7 +162,8 @@ def test_readme_quickstart_as_written(tmp_path: Path, request: pytest.FixtureReq
         assert observed_home.returncode == 0, observed_home.stderr
         assert observed_home.stdout == str(remote_home)
 
-        first_output = _run_block(blocks[0], 1, env=env, cwd=tmp_path)
+        first_output = _run_block(direct_script, 1, env=env, cwd=tmp_path)
+        assert "verdict: published via direct (small_payload)" in first_output, first_output
         direct_source = workstation_home / "hopcopy-quickstart" / "input.txt"
         direct_copy = remote_home / "hopcopy-quickstart" / "input.txt"
         assert direct_source.exists(), first_output
@@ -174,14 +177,8 @@ def test_readme_quickstart_as_written(tmp_path: Path, request: pytest.FixtureReq
         assert remote_config.stat().st_mode & 0o777 == 0o600
         relay_backing = tmp_path / "hopcopy-quickstart"
 
-        output = _run_block(blocks[1], 2, env=env, cwd=tmp_path)
-        final_line = output.rstrip().splitlines()[-1]
-        try:
-            envelope = json.loads(final_line)
-        except ValueError as exc:
-            pytest.fail(f"README relay copy did not end with a JSON envelope: {final_line!r}: {exc}")
-        assert envelope["ok"] is True, envelope
-        assert envelope["result"]["route"] == "relay", envelope
+        output = _run_block(relay_script, 2, env=env, cwd=tmp_path)
+        assert "verdict: published via relay (large_payload)" in output, output
         relay_source = workstation_home / "hopcopy-quickstart" / "large-input.bin"
         relay_copy = remote_home / "hopcopy-quickstart" / "input-relay.bin"
         assert relay_source.stat().st_size == 2 * 1024 * 1024

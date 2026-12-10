@@ -210,3 +210,12 @@ def test_documented_exit_classes_and_error_codes_exist():
 
 def test_agent_guidance_package_copy_is_identical():
     assert (DOCS / "agent-guidance.md").read_bytes() == (ROOT / "src/hopcopy/agent-guidance.md").read_bytes()
+
+
+def test_readme_links_are_absolute():
+    # The README is also the PyPI project description, where relative links do not resolve.
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    targets = re.findall(r"\]\(([^)\s]+)\)", readme) + re.findall(r"<(https?://[^>]+)>", readme)
+    assert targets, "the README has no links"
+    relative = [target for target in targets if not target.startswith("https://")]
+    assert relative == [], f"relative links in README.md: {relative}"

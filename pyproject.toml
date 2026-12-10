@@ -6,10 +6,34 @@ build-backend = "setuptools.build_meta"
 name = "hopcopy"
 dynamic = ["version"]
 description = "A command-line tool for copying files between configured sites."
+readme = "README.md"
 requires-python = ">=3.11"
 license = "GPL-3.0-or-later"
 license-files = ["LICENSE"]
+authors = [{ name = "Feng Lin" }]
+keywords = ["ssh", "rclone", "file-transfer", "copy", "hpc", "cluster", "cli"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: System :: Archiving :: Mirroring",
+    "Topic :: Utilities",
+]
 dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/flin2/hopcopy"
+Source = "https://github.com/flin2/hopcopy"
+Issues = "https://github.com/flin2/hopcopy/issues"
+Changelog = "https://github.com/flin2/hopcopy/blob/main/CHANGELOG.md"
 
 [project.scripts]
 hopcopy = "hopcopy.cli:main"
